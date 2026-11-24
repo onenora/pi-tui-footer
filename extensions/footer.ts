@@ -178,6 +178,7 @@ const EFFORT_COLOR: Record<string, ThemeColor> = {
 	medium: "thinkingMedium",
 	high: "thinkingHigh",
 	xhigh: "thinkingXhigh",
+	max: "thinkingMax",
 };
 
 // SGR carries colours and stays; every other escape or control character becomes a space.

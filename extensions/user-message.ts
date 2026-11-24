@@ -17,13 +17,16 @@ const SGR = /\x1b\[[\d;]*m/g;
 // The OSC 133 prompt-zone marks pi puts in front of the first and last line.
 const LEAD = /^(?:\x1b\][^\x07]*\x07)*/;
 
-type Render = (this: UserMessageComponent, width: number) => string[];
+type Render = (this: UserMessageComponent, width: number) => readonly string[];
+type Cache = { source: readonly string[]; width: number; pad: number; lines: readonly string[] };
 type Patch = { original: Render; enabled: () => boolean };
 type Proto = { render: Render; outputPad?: number; [PATCH]?: Patch };
 
+const CACHE = new WeakMap<UserMessageComponent, Cache>();
+
 const trimEnd = (line: string) => line.replace(TAIL, (tail) => tail.match(SGR)?.join("") ?? "");
 
-function alignRight(lines: string[], width: number, pad: number): string[] {
+function alignRight(lines: readonly string[], width: number, pad: number): string[] {
 	const trimmed = lines.map(trimEnd);
 	const widest = Math.max(0, ...trimmed.map((line) => visibleWidth(line)));
 	const shift = Math.max(0, width - widest - pad);
@@ -49,6 +52,14 @@ export function plainUserMessages(enabled: () => boolean): void {
 		const lines = patch.original.call(this, width);
 		if (!patch.enabled()) return lines;
 		const pad = (this as unknown as Proto).outputPad ?? 1;
-		return alignRight(lines.map((line) => line.replace(BACKGROUND, "")), width, pad);
+		const hit = CACHE.get(this);
+		if (hit && hit.source === lines && hit.width === width && hit.pad === pad) return hit.lines;
+		const out = alignRight(
+			lines.map((line) => line.replace(BACKGROUND, "")),
+			width,
+			pad,
+		);
+		CACHE.set(this, { source: lines, width, pad, lines: out });
+		return out;
 	};
 }

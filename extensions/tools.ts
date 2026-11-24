@@ -41,20 +41,21 @@ function rowOf(state: object | undefined): Row {
 	return row;
 }
 
-/** Content of a shell Box (edit's call header) without its background and padding; read fresh each pass. */
-function content(inner: Component): Component {
-	if (!(inner instanceof Box)) return inner;
-	const box = inner;
-	const view = new Container();
-	view.render = (width) => box.children.flatMap((c) => c.render(width));
-	view.invalidate = () => box.invalidate();
-	return view;
+interface FrameCache {
+	width: number;
+	openTop: boolean;
+	openBottom: boolean;
+	side: string;
+	innerLines: readonly string[];
+	lines: readonly string[];
 }
 
 class Frame implements Component {
 	/** Whether the last render left the bottom open; undefined when too narrow to frame. */
 	openBottom: boolean | undefined;
 	private top = 0;
+	private readonly boxView = new Container();
+	private cache: FrameCache | undefined;
 
 	constructor(
 		private readonly row: Row,
@@ -65,31 +66,53 @@ class Frame implements Component {
 		row[role] = this;
 	}
 
-	render(width: number): string[] {
-		const body = content(this.inner);
+	/** Content of a shell Box (edit's call header) without its background and padding. */
+	private renderBody(width: number): readonly string[] {
+		if (!(this.inner instanceof Box)) return this.inner.render(width);
+		this.boxView.children = this.inner.children;
+		return this.boxView.render(width);
+	}
+
+	render(width: number): readonly string[] {
 		if (width <= OVERHEAD) {
 			this.openBottom = undefined;
-			return body.render(width);
+			this.cache = undefined;
+			return this.renderBody(width);
 		}
 		// pi renders the call before the result in every pass.
 		const openTop = this.role === "result" && this.row.call?.openBottom === true;
 		const openBottom = this.role === "call" && this.row.result !== undefined;
 		this.openBottom = openBottom;
+		this.top = openTop ? 0 : 1;
 
 		const inner = width - OVERHEAD;
-		const rule = "─".repeat(width - 2);
+		const innerLines = this.renderBody(inner);
 		const side = this.paint("│");
+		const hit = this.cache;
+		if (
+			hit &&
+			hit.width === width &&
+			hit.openTop === openTop &&
+			hit.openBottom === openBottom &&
+			hit.side === side &&
+			hit.innerLines === innerLines
+		) {
+			return hit.lines;
+		}
+
+		const rule = "─".repeat(width - 2);
 		const out: string[] = [];
 		if (!openTop) out.push(this.paint(`╭${rule}╮`));
-		this.top = out.length;
-		for (const line of body.render(inner)) {
+		for (const line of innerLines) {
 			out.push(`${side} ${line}${" ".repeat(Math.max(0, inner - visibleWidth(line)))} ${side}`);
 		}
 		if (!openBottom) out.push(this.paint(`╰${rule}╯`));
+		this.cache = { width, openTop, openBottom, side, innerLines, lines: out };
 		return out;
 	}
 
 	invalidate(): void {
+		this.cache = undefined;
 		this.inner.invalidate();
 	}
 

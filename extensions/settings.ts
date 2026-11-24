@@ -215,7 +215,7 @@ export async function openSettings(
 		const body = (width: number) => {
 			// Drop the blank rows the list reserves for its own (suppressed) hint.
 			const rows = (l: SettingsList) => {
-				const out = l.render(width);
+				const out = [...l.render(width)];
 				while (out.length && !out.at(-1)!.trim()) out.pop();
 				return out;
 			};
