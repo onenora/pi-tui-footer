@@ -8,6 +8,8 @@
 import { hostname } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type {
+	AfterProviderResponseEvent,
+	ContextUsage,
 	ExtensionAPI,
 	ExtensionContext,
 	ReadonlyFooterDataProvider,
@@ -151,16 +153,20 @@ const cacheHitColor = (pct: number): ThemeColor => (pct < 30 ? "error" : pct < 7
 function providerColor(provider: string): ThemeColor {
 	switch (provider.toLowerCase()) {
 		case "anthropic":
+		case "radius":
 			return "accent";
 		case "openai":
 		case "openai-codex":
+		case "azure":
 			return "success";
 		case "google":
 		case "google-vertex":
+		case "google-ai-ultra":
 			return "warning";
 		case "amazon-bedrock":
 			return "thinkingHigh";
 		case "github-copilot":
+		case "openrouter":
 			return "mdLink";
 		case "deepseek":
 			return "thinkingLow";
@@ -170,6 +176,15 @@ function providerColor(provider: string): ThemeColor {
 		default:
 			return "muted";
 	}
+}
+
+function headerValue(headers: Record<string, string>, name: string): string | undefined {
+	if (name in headers) return headers[name];
+	const lower = name.toLowerCase();
+	for (const [k, v] of Object.entries(headers)) {
+		if (k.toLowerCase() === lower) return v;
+	}
+	return undefined;
 }
 
 const EFFORT_COLOR: Record<string, ThemeColor> = {
@@ -230,26 +245,28 @@ function gitSegment(theme: Theme, git: GitStatus, g: FooterGlyphs, on: Config["f
 /** Full context bar, and the icon + percentage form it falls back to; without the bar, the icon goes too. */
 function contextSegment(
 	theme: Theme,
-	ctx: ExtensionContext,
+	usage: ContextUsage | undefined,
+	modelWindow: number | undefined,
 	width: number,
 	g: FooterGlyphs,
 	ascii: boolean,
 	showBar: boolean,
 ): { full: string; compact: string } | undefined {
-	const usage = ctx.getContextUsage();
-	const window = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+	const window = usage?.contextWindow ?? modelWindow ?? 0;
 	// Shown at 0% once the window is known, so the right side never collapses.
 	if (window <= 0) return undefined;
-	const pct = usage?.percent ?? 0;
-	const color = stressColor(pct);
+	const unknown = usage !== undefined && (usage.percent === null || usage.tokens === null);
+	const pct = unknown ? 0 : (usage?.percent ?? 0);
+	const color: ThemeColor = unknown ? "muted" : stressColor(pct);
 	const icon = theme.fg(color, g.context);
-	const pctText = theme.fg(color, `${pct.toFixed(1)}%`);
-	const size = `${theme.fg("text", fmtTokens(usage?.tokens ?? 0))}${theme.fg("dim", "/")}${theme.fg("text", fmtTokens(window))}`;
+	const pctText = theme.fg(color, unknown ? "?%" : `${pct.toFixed(1)}%`);
+	const usedText = unknown ? theme.fg("muted", "?") : theme.fg("text", fmtTokens(usage?.tokens ?? 0));
+	const size = `${usedText}${theme.fg("dim", "/")}${theme.fg("text", fmtTokens(window))}`;
 	if (!showBar) return { full: `${pctText} ${theme.fg("dim", "·")} ${size}`, compact: pctText };
 	// The bar gives way before the left segments are squeezed.
 	const reserved = visibleWidth(icon) + visibleWidth(pctText) + visibleWidth(size) + 7;
 	const barWidth = Math.max(4, Math.min(12, width - reserved));
-	const filled = Math.max(0, Math.min(barWidth, Math.round((pct / 100) * barWidth)));
+	const filled = unknown ? 0 : Math.max(0, Math.min(barWidth, Math.round((pct / 100) * barWidth)));
 	// ▪/▫ sit at the height of the brackets, unlike full blocks.
 	const bar =
 		theme.fg("dim", "[") +
@@ -262,7 +279,13 @@ function contextSegment(
 	};
 }
 
-function statsBlock(theme: Theme, t: Totals, g: FooterGlyphs, on: Config["footerSegments"]): string {
+function statsBlock(
+	theme: Theme,
+	t: Totals,
+	g: FooterGlyphs,
+	on: Config["footerSegments"],
+	billing: string | undefined,
+): string {
 	const stats: string[] = [];
 	if (on.tokens) {
 		stats.push(theme.fg("accent", `${g.input} ${formatInput(t.input, t.cacheRead)}`));
@@ -272,7 +295,10 @@ function statsBlock(theme: Theme, t: Totals, g: FooterGlyphs, on: Config["footer
 			stats.push(theme.fg(cacheHitColor(t.latestCacheHitRate), `${g.cacheHit} ${t.latestCacheHitRate.toFixed(1)}%`));
 		}
 	}
-	if (on.cost) stats.push(theme.fg("warning", `${g.cost} $${t.cost.toFixed(3)}`));
+	if (on.cost) {
+		const label = billing ? ` ${theme.fg("dim", billing)}` : "";
+		stats.push(theme.fg("warning", `${g.cost} $${t.cost.toFixed(3)}`) + label);
+	}
 	return stats.join(` ${theme.fg("dim", "|")} `);
 }
 
@@ -284,7 +310,8 @@ export class FooterInfo {
 	lastRunMs: number | undefined;
 	private git: GitStatus = NO_GIT;
 	private runtime: Runtime | null = null;
-	private totalsCache: { key: string; totals: Totals } | undefined;
+	private statsCache: { key: string; totals: Totals; contextUsage: ContextUsage | undefined } | undefined;
+	private radiusPool: { provider: string; modelId: string; pool: "plan" | "payg" } | undefined;
 	private gitBusy = false;
 	private gitQueued: string | undefined;
 
@@ -296,9 +323,48 @@ export class FooterInfo {
 	) {}
 
 	reset(): void {
-		this.totalsCache = undefined;
+		this.statsCache = undefined;
+		this.radiusPool = undefined;
 		this.runStart = undefined;
 		this.lastRunMs = undefined;
+	}
+
+	invalidateStats(): void {
+		this.statsCache = undefined;
+	}
+
+	onProviderResponse(event: AfterProviderResponseEvent, ctx: ExtensionContext): void {
+		if (event.status < 200 || event.status >= 300) return;
+		const model = ctx.model;
+		const raw = model?.api === "pi-messages" ? headerValue(event.headers, "x-radius-credit-pool") : undefined;
+		const pool: "plan" | "payg" | undefined = raw === "plan" || raw === "payg" ? raw : undefined;
+		const next = pool && model ? { provider: model.provider, modelId: model.id, pool } : undefined;
+		const changed =
+			this.radiusPool?.provider !== next?.provider ||
+			this.radiusPool?.modelId !== next?.modelId ||
+			this.radiusPool?.pool !== next?.pool;
+		this.radiusPool = next;
+		if (changed) this.redraw();
+	}
+
+	private billingLabel(ctx: ExtensionContext): string | undefined {
+		const model = ctx.model;
+		if (!model) return undefined;
+		if (
+			model.api === "pi-messages" &&
+			this.radiusPool?.provider === model.provider &&
+			this.radiusPool.modelId === model.id
+		) {
+			return this.radiusPool.pool === "plan" ? "(sub)" : "(payg)";
+		}
+		if (model.provider === "kimi-coding") return "(sub)";
+		if (
+			ctx.modelRegistry.isUsingOAuth(model) &&
+			ctx.modelRegistry.getProvider(model.provider)?.auth.oauth?.isSubscription === true
+		) {
+			return "(sub)";
+		}
+		return undefined;
 	}
 
 	// A request that arrives mid-flight runs once more afterwards, so the last change always lands.
@@ -329,12 +395,15 @@ export class FooterInfo {
 		this.redraw();
 	}
 
-	// Entries are append-only and every append moves the leaf, so session + leaf identify the totals.
-	private totals(ctx: ExtensionContext): Totals {
+	// Entries are append-only and every append moves the leaf, so session + leaf + model identify stats.
+	private sessionStats(ctx: ExtensionContext): { totals: Totals; contextUsage: ContextUsage | undefined } {
 		const sm = ctx.sessionManager;
-		const key = `${sm.getSessionId()}:${sm.getLeafId() ?? ""}`;
-		if (this.totalsCache?.key !== key) this.totalsCache = { key, totals: sumUsage(ctx) };
-		return this.totalsCache.totals;
+		const model = ctx.model;
+		const key = `${sm.getSessionId()}:${sm.getLeafId() ?? ""}:${model?.provider ?? ""}:${model?.id ?? ""}:${model?.contextWindow ?? 0}`;
+		if (this.statsCache?.key !== key) {
+			this.statsCache = { key, totals: sumUsage(ctx), contextUsage: ctx.getContextUsage() };
+		}
+		return this.statsCache;
 	}
 
 	/** Glyphs for the header and the run summary. */
@@ -402,7 +471,10 @@ export class FooterInfo {
 			left.push({ text, compact: tps ? timer : undefined, priority: 3 });
 		}
 
-		const context = on.context ? contextSegment(theme, ctx, width, g, mode === "ascii", on.contextBar) : undefined;
+		const { totals, contextUsage } = this.sessionStats(ctx);
+		const context = on.context
+			? contextSegment(theme, contextUsage, ctx.model?.contextWindow, width, g, mode === "ascii", on.contextBar)
+			: undefined;
 		const all = [...left];
 		if (context) {
 			const compact = visibleWidth(context.compact) < visibleWidth(context.full) ? context.compact : undefined;
@@ -426,7 +498,7 @@ export class FooterInfo {
 			modelParts.push(theme.fg(EFFORT_COLOR[effort] ?? "thinkingMedium", `${g.thinking} ${effort}`));
 		}
 		const modelBlock = modelParts.join(theme.fg("dim", " · "));
-		let stats = statsBlock(theme, this.totals(ctx), g, on);
+		let stats = statsBlock(theme, totals, g, on, this.billingLabel(ctx));
 		let modelFit = "";
 		if (visibleWidth(stats) > width) stats = truncateToWidth(stats, width, ellipsis);
 		else if (width - visibleWidth(stats) - 1 > 0) {

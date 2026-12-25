@@ -113,6 +113,7 @@ class Frame implements Component {
 
 	invalidate(): void {
 		this.cache = undefined;
+		this.boxView.invalidate();
 		this.inner.invalidate();
 	}
 

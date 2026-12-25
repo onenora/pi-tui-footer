@@ -77,6 +77,7 @@ export class RoundedEditor extends CustomEditor {
 	/** Full width of the current pass; Editor itself renders inside the frame, so its borders get the inner width. */
 	private outer = 0;
 	private bottom = "";
+	private bottomRow = 0;
 
 	constructor(
 		private readonly host: TUI,
@@ -125,6 +126,7 @@ export class RoundedEditor extends CustomEditor {
 		// [top border, body…, bottom border, autocomplete…]
 		const found = lines.indexOf(this.bottom, 1);
 		const end = found === -1 ? lines.length : found;
+		this.bottomRow = end;
 		const rail = this.borderColor("│");
 		// Autocomplete rows stay as the inner render left them.
 		return lines.map((line, i) =>
@@ -134,7 +136,8 @@ export class RoundedEditor extends CustomEditor {
 
 	override handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (!this.framed()) return super.handleMouse(event);
-		return super.handleMouse({ ...event, x: Math.max(0, event.x - 2), width: event.width - FRAME });
+		const x = event.y > this.bottomRow ? event.x : Math.max(0, event.x - 2);
+		return super.handleMouse({ ...event, x, width: event.width - FRAME });
 	}
 
 	/** Bar and underline come from the terminal's hardware cursor; pi's painted block is dropped above. */

@@ -4,7 +4,7 @@
  */
 
 import { type ExtensionAPI, type ExtensionContext, type Theme, VERSION } from "@earendil-works/pi-coding-agent";
-import { foregroundAnsi, rgbColor, truncateToWidth } from "@earendil-works/pi-tui";
+import { type Component, foregroundAnsi, rgbColor, truncateToWidth } from "@earendil-works/pi-tui";
 import { fmtPath } from "./format.ts";
 import type { Glyphs } from "./icons.ts";
 
@@ -72,4 +72,27 @@ export function renderHeader(
 			? logo(theme).map((row, i) => ` ${row}${" ".repeat(GAP)}${truncateToWidth(info[i]!, room, g.ellipsis)}`)
 			: info.map((line) => truncateToWidth(` ${line}`, width, g.ellipsis));
 	return ["", ...lines, ""];
+}
+
+export function createHeader(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	theme: Theme,
+	glyphs: () => Glyphs,
+): Component {
+	let cache: { width: number; key: string; lines: readonly string[] } | undefined;
+	return {
+		render(width: number): readonly string[] {
+			const g = glyphs();
+			const model = ctx.model;
+			const key = `${model?.provider ?? ""}:${model?.id ?? ""}:${model?.name ?? ""}:${model?.reasoning ? pi.getThinkingLevel() : ""}:${ctx.cwd}:${g.ellipsis}`;
+			if (cache && cache.width === width && cache.key === key) return cache.lines;
+			const lines = renderHeader(pi, ctx, theme, g, width);
+			cache = { width, key, lines };
+			return lines;
+		},
+		invalidate() {
+			cache = undefined;
+		},
+	};
 }

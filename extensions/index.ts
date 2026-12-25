@@ -8,7 +8,7 @@ import { type Config, loadConfig, saveConfig } from "./config.ts";
 import { CURSOR_RESET, RoundedEditor } from "./editor.ts";
 import { FooterInfo } from "./footer.ts";
 import { oneLine } from "./format.ts";
-import { renderHeader } from "./header.ts";
+import { createHeader } from "./header.ts";
 import { openSettings } from "./settings.ts";
 import { formatSummary, Telemetry } from "./telemetry.ts";
 import { registerTools } from "./tools.ts";
@@ -32,7 +32,7 @@ export default function piTui(pi: ExtensionAPI): void {
 	plainUserMessages(() => config.enabled);
 
 	const install = (ctx: ExtensionContext) => {
-		if (!ctx.hasUI) return;
+		if (ctx.mode !== "tui") return;
 		const ui = ctx.ui;
 		if (!config.enabled) {
 			resetCursor();
@@ -48,21 +48,16 @@ export default function piTui(pi: ExtensionAPI): void {
 			const offBranch = data.onBranchChange(() => void info.refreshGit(ctx.cwd));
 			return {
 				render: (width) => info.render(ctx, theme, width),
-				invalidate() {},
+				invalidate() {
+					info.invalidateStats();
+				},
 				dispose() {
 					offBranch();
 					if (redraw === own) redraw = () => {};
 				},
 			};
 		});
-		ui.setHeader(
-			config.header
-				? (_tui, theme) => ({
-						render: (width) => renderHeader(pi, ctx, theme, info.glyphs(), width),
-						invalidate() {},
-					})
-				: undefined,
-		);
+		ui.setHeader(config.header ? (_tui, theme) => createHeader(pi, ctx, theme, () => info.glyphs()) : undefined);
 		ui.setEditorComponent((tui, theme, keybindings) => {
 			resetCursor = () => tui.terminal.write(CURSOR_RESET);
 			return new RoundedEditor(tui, theme, keybindings, () => config.cursorStyle);
@@ -144,13 +139,26 @@ export default function piTui(pi: ExtensionAPI): void {
 		redraw();
 	});
 
-	pi.on("model_select", () => redraw());
+	pi.on("after_provider_response", (event, ctx) => info.onProviderResponse(event, ctx));
+	pi.on("session_info_changed", () => redraw());
+	pi.on("session_tree", () => {
+		info.invalidateStats();
+		redraw();
+	});
+	pi.on("session_compact", () => {
+		info.invalidateStats();
+		redraw();
+	});
+	pi.on("model_select", () => {
+		info.invalidateStats();
+		redraw();
+	});
 	pi.on("thinking_level_select", () => redraw());
 
 	pi.registerCommand("pi-tui", {
 		description: "pi-tui settings / 界面设置",
 		handler: async (_args, ctx) => {
-			if (!ctx.hasUI) return;
+			if (ctx.mode !== "tui") return;
 			const before = config;
 			await openSettings(
 				ctx,

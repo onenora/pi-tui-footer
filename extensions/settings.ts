@@ -1,7 +1,7 @@
 /** `/pi-tui` settings list, in Chinese or English. Every change saves and applies at once. */
 
 import { type ExtensionCommandContext, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
-import { type Component, matchesKey, SettingsList, truncateToWidth } from "@earendil-works/pi-tui";
+import { type Component, matchesKey, SettingsList, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { type Config, type Language, SEGMENTS, type Segment, type Spacing } from "./config.ts";
 
 type Choice<T> = { value: T; zh: string; en: string };
@@ -212,6 +212,7 @@ export async function openSettings(
 
 		// Every page takes the height of the tallest one, so switching pages never moves the screen.
 		let height = 0;
+		let listRows = 0;
 		const body = (width: number) => {
 			// Drop the blank rows the list reserves for its own (suppressed) hint.
 			const rows = (l: SettingsList) => {
@@ -222,6 +223,7 @@ export async function openSettings(
 			height ||= Math.max(...PAGES.map((_, i) => rows(buildList(i)).length));
 			selectedLabel = "";
 			const lines = rows(list);
+			listRows = lines.length;
 			const hint = OPTIONS.find((o) => PAGES[page]!.ids(o.id) && label(o) === selectedLabel.trim())?.hint;
 			return [
 				...lines,
@@ -232,7 +234,18 @@ export async function openSettings(
 			];
 		};
 
+		const tabAt = (x: number): number | undefined => {
+			let col = 0;
+			for (let i = 0; i < PAGES.length; i++) {
+				const w = visibleWidth(` ${label(PAGES[i]!)} `);
+				if (x >= col && x < col + w) return i;
+				col += w + 1;
+			}
+			return undefined;
+		};
+
 		const view: Component = {
+			capturesViewportInput: true,
 			render: (width) => [
 				truncateToWidth(theme.bold(theme.fg("accent", TITLE[lang])), width),
 				"",
@@ -241,12 +254,29 @@ export async function openSettings(
 				...body(width),
 				truncateToWidth(theme.fg("dim", KEYS[lang]), width),
 			],
-			invalidate: () => list.invalidate(),
+			invalidate: () => {
+				height = 0;
+				list.invalidate();
+			},
 			handleInput: (data) => {
 				if (matchesKey(data, "tab") || matchesKey(data, "right")) turn(1);
 				else if (matchesKey(data, "shift+tab") || matchesKey(data, "left")) turn(-1);
 				else list.handleInput(data);
 				tui.requestRender();
+			},
+			handleMouse: (event) => {
+				if (event.y === 2 && event.type === "click" && event.button === "left") {
+					const hit = tabAt(event.x);
+					if (hit !== undefined && hit !== page) {
+						page = hit;
+						list = buildList();
+						return { handled: true, render: true };
+					}
+					return undefined;
+				}
+				const listY = event.y - 4;
+				if (listY < 0 || listY >= listRows) return undefined;
+				return list.handleMouse?.({ ...event, y: listY, height: listRows });
 			},
 		};
 		return view;
